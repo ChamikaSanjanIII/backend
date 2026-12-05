@@ -4,6 +4,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { generateSitemaps } from './generate_sitemap.js';
 import { localizeDocumentImages, rewriteDocumentLinksFromLocal, listHostedImages, deleteHostedImages } from './imageHost.js';
@@ -63,6 +64,8 @@ mongoose.connect(process.env.MONGO_URI || 'mongodb://localhost:27017/cmoviez')
     console.log('MongoDB connected successfully');
     // Generate sitemaps on startup to include all existing films
     generateSitemaps().catch(err => console.error('[Sitemap] Startup generation error:', err.message));
+    // Ensure pre-computed catalog stats exist in DB on startup
+    ensureCatalogStatsOnStartup().catch(err => console.error('[CatalogStats] Startup sync error:', err.message));
   })
   .catch(err => console.error('MongoDB connection error:', err));
 
@@ -142,6 +145,324 @@ const movieRequestSchema = new mongoose.Schema({
 });
 
 const MovieRequest = mongoose.model('MovieRequest', movieRequestSchema, 'movie_requests');
+
+// ── Contact Message Schema ─────────────────────────────────────────────────────
+const contactMessageSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true },
+  email: { type: String, required: true, trim: true },
+  topic: { type: String, default: 'General Inquiry', trim: true },
+  message: { type: String, required: true, trim: true },
+  status: { type: String, enum: ['unread', 'read', 'replied'], default: 'unread' },
+  adminNote: { type: String, default: '' }
+}, {
+  timestamps: true
+});
+
+const ContactMessage = mongoose.model('ContactMessage', contactMessageSchema, 'contact_messages');
+
+// ── Site User Schema (Google Sign-In / Sign-Up) ────────────────────────────────
+const userSchema = new mongoose.Schema({
+  googleId: { type: String, required: true, unique: true, index: true },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  name: { type: String, default: '' },
+  picture: { type: String, default: '' },
+  lastLoginAt: { type: Date, default: Date.now }
+}, {
+  timestamps: true
+});
+
+const User = mongoose.model('User', userSchema, 'users');
+
+// ── User Reviews (Comments & Ratings) Schema ───────────────────────────────────
+const reviewSchema = new mongoose.Schema({
+  mediaId: { type: String, required: true, index: true },
+  userId: { type: String, required: true, index: true },
+  userName: { type: String, default: 'User' },
+  userPicture: { type: String, default: '' },
+  rating: { type: Number, min: 1, max: 5, default: null },
+  comment: { type: String, default: '', trim: true, maxlength: 1000 }
+}, {
+  timestamps: true
+});
+reviewSchema.index({ mediaId: 1, userId: 1 }, { unique: true });
+
+const Review = mongoose.model('Review', reviewSchema, 'reviews');
+
+const USER_TOKEN_SECRET = process.env.USER_JWT_SECRET || process.env.ADMIN_TOKEN || 'cmoviez-user-secret-key';
+
+function signUserToken(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const exp = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30; // 30 days
+  const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', USER_TOKEN_SECRET)
+    .update(`${header}.${body}`)
+    .digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+function verifyUserToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', USER_TOKEN_SECRET)
+    .update(`${header}.${body}`)
+    .digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (parsed.exp && parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// ── Pre-computed Catalog Stats Schema (saved in MongoDB to avoid full-DB reads for counts) ──
+const catalogStatsSchema = new mongoose.Schema({
+  _id: { type: String, default: 'global' },
+  totalTitles: { type: Number, default: 0 },
+  categories: { type: mongoose.Schema.Types.Mixed, default: {} },
+  languages: { type: mongoose.Schema.Types.Mixed, default: {} },
+  genres: { type: mongoose.Schema.Types.Mixed, default: {} },
+  years: { type: mongoose.Schema.Types.Mixed, default: {} },
+  updatedAt: { type: Date, default: Date.now }
+}, {
+  minimize: false,
+  strict: false
+});
+
+const CatalogStats = mongoose.model('CatalogStats', catalogStatsSchema, 'catalog_stats');
+
+function parseGenresForStats(rawGenres, rawGenre) {
+  const val = rawGenres ?? rawGenre;
+  if (!val) return [];
+  let arr = [];
+  if (Array.isArray(val)) {
+    arr = val.map(String);
+  } else if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try { arr = JSON.parse(trimmed).map(String); } catch { arr = trimmed.split(','); }
+    } else {
+      arr = trimmed.split(',');
+    }
+  } else {
+    arr = [String(val)];
+  }
+  return arr
+    .map(g => g.trim())
+    .filter(Boolean)
+    .map(g => {
+      const lower = g.toLowerCase();
+      if (lower === 'sci-fi' || lower === 'sci fi') return 'Science Fiction';
+      return g;
+    });
+}
+
+function getItemTypeForStats(doc, sourceCol, parsedGenres) {
+  if (
+    sourceCol === 'anime' ||
+    doc.type === 'anime' ||
+    doc.isAnime ||
+    parsedGenres.some(g => g.toLowerCase() === 'animation')
+  ) {
+    return 'anime';
+  }
+  if (
+    sourceCol === 'tvshows' ||
+    doc.type === 'tv' ||
+    doc.type === 'tvshow' ||
+    (Array.isArray(doc.seasons) && doc.seasons.length > 0)
+  ) {
+    return 'tv';
+  }
+  return 'movie';
+}
+
+let catalogStatsRebuildTimer = null;
+let catalogStatsRebuilding = false;
+
+async function rebuildCatalogStats() {
+  if (catalogStatsRebuilding) return null;
+  catalogStatsRebuilding = true;
+  try {
+    const projection = {
+      id: 1, slug: 1, title: 1, genres: 1, genre: 1, year: 1,
+      rating: 1, poster: 1, posterUrl: 1, image: 1, type: 1,
+      isAnime: 1, seasons: 1, language: 1, audio: 1
+    };
+
+    const [moviesDocs, tvDocs, animeDocs, upcomingCount] = await Promise.all([
+      Movie.find({}, projection).lean(),
+      TVShow.find({}, projection).lean(),
+      Anime.find({}, projection).lean(),
+      Upcoming.countDocuments({})
+    ]);
+
+    // Deduplicate across movies, tvshows, anime by id (matching frontend allMovies)
+    const uniqueMap = new Map();
+    const tagAndAdd = (docs, source) => {
+      for (const d of docs) {
+        const key = String(d.id || d._id || '');
+        if (!key) continue;
+        uniqueMap.set(key, { ...d, _source: source });
+      }
+    };
+    tagAndAdd(moviesDocs, 'movies');
+    tagAndAdd(tvDocs, 'tvshows');
+    tagAndAdd(animeDocs, 'anime');
+
+    const allDocs = Array.from(uniqueMap.values());
+
+    const categories = {
+      'recently-added': Math.min(allDocs.length, 20),
+      movies: moviesDocs.length,
+      'tv-shows': tvDocs.length,
+      anime: animeDocs.length,
+      upcoming: upcomingCount
+    };
+
+    const languages = {};
+    const genreBuckets = {};
+    const years = {};
+
+    for (const doc of allDocs) {
+      const parsedGenres = parseGenresForStats(doc.genres, doc.genre);
+      const itemType = getItemTypeForStats(doc, doc._source, parsedGenres);
+      const poster = doc.poster || doc.posterUrl || doc.image || '';
+      const numericRating = parseFloat(doc.rating);
+      const hasValidRating = !Number.isNaN(numericRating) && numericRating > 0;
+
+      // Language counts
+      const langParts = new Set();
+      if (doc.language) {
+        String(doc.language).toLowerCase().split(/[,/|]+/).forEach(p => {
+          const t = p.trim();
+          if (t) langParts.add(t);
+        });
+      }
+      if (doc.audio) {
+        const audioStr = Array.isArray(doc.audio) ? doc.audio.join(',') : String(doc.audio);
+        audioStr.toLowerCase().split(/[,/|]+/).forEach(p => {
+          const t = p.trim();
+          if (t) langParts.add(t);
+        });
+      }
+      for (const lp of langParts) {
+        languages[lp] = (languages[lp] || 0) + 1;
+      }
+
+      // Genre counts + rating + poster candidates
+      const seenDocGenres = new Set();
+      for (const g of parsedGenres) {
+        const key = g.toLowerCase();
+        if (seenDocGenres.has(key)) continue;
+        seenDocGenres.add(key);
+
+        if (!genreBuckets[key]) {
+          genreBuckets[key] = {
+            name: g,
+            count: 0,
+            movie: 0,
+            tv: 0,
+            anime: 0,
+            ratingSum: 0,
+            ratingCount: 0,
+            posterCandidates: []
+          };
+        }
+        const b = genreBuckets[key];
+        b.count += 1;
+        b[itemType] = (b[itemType] || 0) + 1;
+        if (hasValidRating) {
+          b.ratingSum += numericRating;
+          b.ratingCount += 1;
+        }
+        if (poster) {
+          b.posterCandidates.push({
+            id: doc.id || doc.slug || String(doc._id || ''),
+            title: doc.title || g,
+            poster,
+            rating: hasValidRating ? numericRating : 0
+          });
+        }
+      }
+
+      // Year counts
+      if (doc.year) {
+        const yKey = String(doc.year).trim();
+        if (yKey) {
+          if (!years[yKey]) {
+            years[yKey] = { count: 0, movie: 0, tv: 0, anime: 0 };
+          }
+          years[yKey].count += 1;
+          years[yKey][itemType] = (years[yKey][itemType] || 0) + 1;
+        }
+      }
+    }
+
+    // Finalize genres with avgRating and top 4 distinct posters
+    const genres = {};
+    for (const [key, b] of Object.entries(genreBuckets)) {
+      b.posterCandidates.sort((a, c) => c.rating - a.rating);
+      const posters = [];
+      const seenPosters = new Set();
+      for (const cand of b.posterCandidates) {
+        if (posters.length >= 4) break;
+        if (!seenPosters.has(cand.poster)) {
+          seenPosters.add(cand.poster);
+          posters.push({ id: cand.id, title: cand.title, poster: cand.poster });
+        }
+      }
+      genres[key] = {
+        name: b.name,
+        count: b.count,
+        movie: b.movie,
+        tv: b.tv,
+        anime: b.anime,
+        avgRating: b.ratingCount > 0 ? (b.ratingSum / b.ratingCount).toFixed(1) : null,
+        posters
+      };
+    }
+
+    const payload = {
+      _id: 'global',
+      totalTitles: allDocs.length,
+      categories,
+      languages,
+      genres,
+      years,
+      updatedAt: new Date()
+    };
+
+    await CatalogStats.findByIdAndUpdate('global', payload, { upsert: true, new: true });
+    console.log(`[CatalogStats] Rebuilt stats: ${allDocs.length} titles, ${Object.keys(genres).length} genres, ${Object.keys(years).length} years`);
+    return payload;
+  } catch (err) {
+    console.error('[CatalogStats] Rebuild error:', err.message);
+    return null;
+  } finally {
+    catalogStatsRebuilding = false;
+  }
+}
+
+function scheduleCatalogStatsRebuild(delayMs = 1500) {
+  if (catalogStatsRebuildTimer) clearTimeout(catalogStatsRebuildTimer);
+  catalogStatsRebuildTimer = setTimeout(() => {
+    catalogStatsRebuildTimer = null;
+    rebuildCatalogStats();
+  }, delayMs);
+}
+
+async function ensureCatalogStatsOnStartup() {
+  const existing = await CatalogStats.findById('global').lean();
+  if (!existing) {
+    await rebuildCatalogStats();
+  }
+}
 
 // Formatting helper to match the exact schema expected by client apps
 function formatDocument(doc) {
@@ -347,6 +668,144 @@ app.get('/api', (req, res) => {
   });
 });
 
+// Public Pre-computed Catalog Stats (single lightweight DB read — avoids scanning all collections)
+app.get('/api/catalog-stats', async (req, res) => {
+  try {
+    let stats = await CatalogStats.findById('global').lean();
+    if (!stats) {
+      stats = await rebuildCatalogStats();
+    }
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    return res.json(stats || {
+      totalTitles: 0,
+      categories: {},
+      languages: {},
+      genres: {},
+      years: {}
+    });
+  } catch (error) {
+    console.error('[CatalogStats] Fetch error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Admin-triggered manual rebuild of catalog stats
+app.post('/api/catalog-stats/rebuild', async (req, res) => {
+  if (!verifyAuth(req)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  try {
+    const stats = await rebuildCatalogStats();
+    return res.json({ success: true, stats });
+  } catch (error) {
+    console.error('[CatalogStats] Manual rebuild error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Public Google Sign-In / Sign-Up (verifies Google ID token, auto-registers or logs in)
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const { credential } = req.body || {};
+    if (!credential || typeof credential !== 'string') {
+      return res.status(400).json({ error: 'Missing Google credential token.' });
+    }
+
+    const verifyRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    if (!verifyRes.ok) {
+      return res.status(401).json({ error: 'Invalid or expired Google token.' });
+    }
+    const payload = await verifyRes.json();
+
+    const expectedClientId = process.env.GOOGLE_CLIENT_ID;
+    if (expectedClientId && payload.aud !== expectedClientId) {
+      return res.status(401).json({ error: 'Google token audience mismatch.' });
+    }
+
+    if (payload.email_verified !== 'true' && payload.email_verified !== true) {
+      return res.status(401).json({ error: 'Google email is not verified.' });
+    }
+
+    const googleId = String(payload.sub || '');
+    const email = String(payload.email || '').toLowerCase().trim();
+    const name = String(payload.name || email.split('@')[0] || 'User').trim();
+    const picture = String(payload.picture || '').trim();
+
+    if (!googleId || !email) {
+      return res.status(400).json({ error: 'Incomplete Google profile data.' });
+    }
+
+    let user = await User.findOne({ $or: [{ googleId }, { email }] });
+    let isNewUser = false;
+
+    if (!user) {
+      isNewUser = true;
+      user = await User.create({
+        googleId,
+        email,
+        name,
+        picture,
+        lastLoginAt: new Date()
+      });
+    } else {
+      user.googleId = googleId;
+      user.name = name || user.name;
+      user.picture = picture || user.picture;
+      user.lastLoginAt = new Date();
+      await user.save();
+    }
+
+    const token = signUserToken({
+      uid: user._id.toString(),
+      email: user.email
+    });
+
+    return res.json({
+      success: true,
+      isNewUser,
+      token,
+      user: {
+        id: user._id.toString(),
+        email: user.email,
+        name: user.name,
+        picture: user.picture,
+        createdAt: user.createdAt
+      }
+    });
+  } catch (error) {
+    console.error('[GoogleAuth] Error:', error);
+    return res.status(500).json({ error: 'Authentication failed. Please try again.' });
+  }
+});
+
+// Get currently signed-in site user
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (!decoded?.uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const user = await User.findById(decoded.uid).lean();
+    if (!user) {
+      return res.status(401).json({ error: 'User not found' });
+    }
+    return res.json({
+      user: {
+        id: user._id.toString(),
+        email: user.email,
+        name: user.name,
+        picture: user.picture,
+        createdAt: user.createdAt
+      }
+    });
+  } catch (error) {
+    console.error('[AuthMe] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // Login
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body;
@@ -493,6 +952,7 @@ app.post('/api/collections/:table/documents', async (req, res) => {
 
     // Auto-regenerate sitemap in background
     generateSitemaps().catch(err => console.error('[Sitemap] Auto-gen error:', err.message));
+    scheduleCatalogStatsRebuild();
 
     return res.status(201).json(formatDocument(newDoc));
   } catch (error) {
@@ -735,6 +1195,7 @@ app.put('/api/collections/:table/documents/:id', async (req, res) => {
 
     // Auto-regenerate sitemap in background
     generateSitemaps().catch(err => console.error('[Sitemap] Auto-gen error:', err.message));
+    scheduleCatalogStatsRebuild();
 
     return res.json(formatDocument(doc));
   } catch (error) {
@@ -1066,6 +1527,7 @@ app.delete('/api/collections/:table/documents/:id', async (req, res) => {
 
     // Auto-regenerate sitemap in background
     generateSitemaps().catch(err => console.error('[Sitemap] Auto-gen error:', err.message));
+    scheduleCatalogStatsRebuild();
 
     return res.json({ success: true, id });
   } catch (error) {
@@ -1167,6 +1629,192 @@ app.delete('/api/requests/:id', async (req, res) => {
     return res.json({ success: true });
   } catch (error) {
     console.error('Delete request error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Contact Message Routes ─────────────────────────────────────────────────────
+
+// Submit a contact message (public)
+app.post('/api/contacts', async (req, res) => {
+  try {
+    const { name, email, topic, message } = req.body || {};
+    if (!name || !String(name).trim() || !email || !String(email).trim() || !message || !String(message).trim()) {
+      return res.status(400).json({ error: 'Name, email, and message are required.' });
+    }
+    const newMsg = new ContactMessage({
+      name: String(name).trim(),
+      email: String(email).trim(),
+      topic: topic ? String(topic).trim() : 'General Inquiry',
+      message: String(message).trim(),
+      status: 'unread'
+    });
+    await newMsg.save();
+    return res.status(201).json({ success: true, contact: newMsg });
+  } catch (error) {
+    console.error('Submit contact error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// List contact messages (admin)
+app.get('/api/contacts', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const status = req.query.status || '';
+    const query = status ? { status } : {};
+    const contacts = await ContactMessage.find(query).sort({ createdAt: -1 }).limit(200);
+
+    const [total, unread, read, replied] = await Promise.all([
+      ContactMessage.countDocuments(),
+      ContactMessage.countDocuments({ status: 'unread' }),
+      ContactMessage.countDocuments({ status: 'read' }),
+      ContactMessage.countDocuments({ status: 'replied' })
+    ]);
+
+    return res.json({ contacts, stats: { total, unread, read, replied } });
+  } catch (error) {
+    console.error('List contacts error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Update contact message status / admin note (admin)
+app.put('/api/contacts/:id', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const { status, adminNote } = req.body || {};
+    const contact = await ContactMessage.findByIdAndUpdate(
+      req.params.id,
+      { ...(status && { status }), ...(adminNote !== undefined && { adminNote }) },
+      { new: true }
+    );
+    if (!contact) return res.status(404).json({ error: 'Not found' });
+    return res.json(contact);
+  } catch (error) {
+    console.error('Update contact error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Delete contact message (admin)
+app.delete('/api/contacts/:id', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const result = await ContactMessage.findByIdAndDelete(req.params.id);
+    if (!result) return res.status(404).json({ error: 'Not found' });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('Delete contact error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ── User Reviews (Comments & Ratings) Routes ───────────────────────────────────
+
+async function getMediaReviewStats(mediaId) {
+  const reviews = await Review.find({ mediaId }).sort({ updatedAt: -1 }).limit(100).lean();
+  const rated = reviews.filter(r => typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5);
+  const averageRating = rated.length > 0
+    ? Number((rated.reduce((sum, r) => sum + r.rating, 0) / rated.length).toFixed(1))
+    : 0;
+  return {
+    reviews,
+    stats: {
+      averageRating,
+      totalRatings: rated.length,
+      totalReviews: reviews.length
+    }
+  };
+}
+
+// Get reviews & ratings for a movie/series/anime (public)
+app.get('/api/reviews/:mediaId', async (req, res) => {
+  try {
+    const mediaId = String(req.params.mediaId || '').trim();
+    if (!mediaId) return res.status(400).json({ error: 'Invalid media ID' });
+    const data = await getMediaReviewStats(mediaId);
+    return res.json(data);
+  } catch (error) {
+    console.error('[Reviews] List error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Add or update a user's rating & comment (registered users only)
+app.post('/api/reviews/:mediaId', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (!decoded?.uid) {
+      return res.status(401).json({ error: 'Please sign in with Google to rate or comment.' });
+    }
+
+    const user = await User.findById(decoded.uid).lean();
+    if (!user) {
+      return res.status(401).json({ error: 'User account not found.' });
+    }
+
+    const mediaId = String(req.params.mediaId || '').trim();
+    const rawRating = req.body?.rating;
+    const comment = String(req.body?.comment || '').trim().slice(0, 1000);
+    const parsedRating = rawRating !== undefined && rawRating !== null && rawRating !== ''
+      ? Number(rawRating)
+      : null;
+
+    if (parsedRating !== null && (Number.isNaN(parsedRating) || parsedRating < 1 || parsedRating > 5)) {
+      return res.status(400).json({ error: 'Rating must be between 1 and 5.' });
+    }
+    if (parsedRating === null && !comment) {
+      return res.status(400).json({ error: 'Please select a star rating or write a comment.' });
+    }
+
+    const review = await Review.findOneAndUpdate(
+      { mediaId, userId: user._id.toString() },
+      {
+        mediaId,
+        userId: user._id.toString(),
+        userName: user.name || user.email.split('@')[0],
+        userPicture: user.picture || '',
+        rating: parsedRating,
+        comment
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    const data = await getMediaReviewStats(mediaId);
+    return res.json({ success: true, review, ...data });
+  } catch (error) {
+    console.error('[Reviews] Save error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Delete a user's own review (or admin)
+app.delete('/api/reviews/:mediaId/:reviewId', async (req, res) => {
+  try {
+    const isAdmin = verifyAuth(req);
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+
+    if (!isAdmin && !decoded?.uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const review = await Review.findById(req.params.reviewId);
+    if (!review) return res.status(404).json({ error: 'Review not found' });
+
+    if (!isAdmin && review.userId !== decoded.uid) {
+      return res.status(403).json({ error: 'You can only delete your own review.' });
+    }
+
+    await Review.findByIdAndDelete(req.params.reviewId);
+    const data = await getMediaReviewStats(req.params.mediaId);
+    return res.json({ success: true, ...data });
+  } catch (error) {
+    console.error('[Reviews] Delete error:', error);
     return res.status(500).json({ error: error.message });
   }
 });
