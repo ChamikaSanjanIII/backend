@@ -39,7 +39,7 @@ app.use(cors({
     // Allow requests with no origin (like mobile apps, server-to-server or cURL)
     if (!origin) return callback(null, true);
 
-    const isExplicitAllowed = ALLOWED_ORIGINS.includes(origin) || 
+    const isExplicitAllowed = ALLOWED_ORIGINS.includes(origin) ||
       (process.env.CORS_ORIGIN && process.env.CORS_ORIGIN.split(',').includes(origin));
 
     // Allow specific testing IP (192.168.1.73) and localhost
@@ -166,6 +166,8 @@ const userSchema = new mongoose.Schema({
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   name: { type: String, default: '' },
   picture: { type: String, default: '' },
+  watchlist: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  likedItems: { type: [mongoose.Schema.Types.Mixed], default: [] },
   lastLoginAt: { type: Date, default: Date.now }
 }, {
   timestamps: true
@@ -849,10 +851,113 @@ app.get('/api/auth/me/activity', async (req, res) => {
 
     const ratings = enriched.filter(r => typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5);
     const comments = enriched.filter(r => r.comment && r.comment.trim().length > 0);
+    const userDoc = await User.findById(decoded.uid, { watchlist: 1, likedItems: 1 }).lean();
 
-    return res.json({ ratings, comments, allReviews: enriched });
+    return res.json({
+      ratings,
+      comments,
+      allReviews: enriched,
+      watchlist: Array.isArray(userDoc?.watchlist) ? userDoc.watchlist : [],
+      likedItems: Array.isArray(userDoc?.likedItems) ? userDoc.likedItems : []
+    });
   } catch (error) {
     console.error('[AuthMeActivity] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Toggle item in authenticated user's Watchlist (saved in MongoDB)
+app.post('/api/auth/me/watchlist', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (!decoded?.uid) {
+      return res.status(401).json({ error: 'Please sign in to manage your watchlist.' });
+    }
+
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(decoded.uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.watchlist) ? user.watchlist : [];
+    const existsIdx = list.findIndex(x => String(x?.id || x?.slug) === itemId);
+    let added = false;
+
+    if (existsIdx >= 0) {
+      list.splice(existsIdx, 1);
+      added = false;
+    } else {
+      list.unshift({
+        id: itemId,
+        slug: item.slug || itemId,
+        title: item.title || 'Untitled',
+        poster: item.poster || '',
+        year: item.year || '',
+        type: item.type || 'movie',
+        addedAt: Date.now()
+      });
+      added = true;
+    }
+
+    user.watchlist = list.slice(0, 300);
+    user.markModified('watchlist');
+    await user.save();
+
+    return res.json({ success: true, added, watchlist: user.watchlist });
+  } catch (error) {
+    console.error('[WatchlistToggle] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Toggle item in authenticated user's Liked list (saved in MongoDB)
+app.post('/api/auth/me/likes', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (!decoded?.uid) {
+      return res.status(401).json({ error: 'Please sign in to like titles.' });
+    }
+
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(decoded.uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.likedItems) ? user.likedItems : [];
+    const existsIdx = list.findIndex(x => String(x?.id || x?.slug) === itemId);
+    let liked = false;
+
+    if (existsIdx >= 0) {
+      list.splice(existsIdx, 1);
+      liked = false;
+    } else {
+      list.unshift({
+        id: itemId,
+        slug: item.slug || itemId,
+        title: item.title || 'Untitled',
+        poster: item.poster || '',
+        year: item.year || '',
+        type: item.type || 'movie',
+        likedAt: Date.now()
+      });
+      liked = true;
+    }
+
+    user.likedItems = list.slice(0, 300);
+    user.markModified('likedItems');
+    await user.save();
+
+    return res.json({ success: true, liked, likedItems: user.likedItems });
+  } catch (error) {
+    console.error('[LikesToggle] Error:', error);
     return res.status(500).json({ error: error.message });
   }
 });
@@ -1402,7 +1507,7 @@ app.get('/api/images', async (req, res) => {
           try {
             const fname = new URL(url).pathname.split('/').pop();
             if (fname) ownerMap.set(fname, { collection: colName, folder: title, role });
-          } catch {}
+          } catch { }
         };
         register(doc.poster, 'poster');
         register(doc.backdrop, 'backdrop');
@@ -1641,8 +1746,8 @@ app.post('/api/requests', async (req, res) => {
 // Public stats — no auth required (counts only, no private data)
 app.get('/api/requests/stats', async (req, res) => {
   try {
-    const total    = await MovieRequest.countDocuments();
-    const pending  = await MovieRequest.countDocuments({ status: 'pending' });
+    const total = await MovieRequest.countDocuments();
+    const pending = await MovieRequest.countDocuments({ status: 'pending' });
     const complete = await MovieRequest.countDocuments({ status: 'complete' });
     const rejected = await MovieRequest.countDocuments({ status: 'rejected' });
     return res.json({ total, pending, complete, rejected });
