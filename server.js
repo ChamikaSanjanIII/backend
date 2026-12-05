@@ -806,6 +806,90 @@ app.get('/api/auth/me', async (req, res) => {
   }
 });
 
+// Get currently signed-in site user's activity (ratings & comments with media metadata)
+app.get('/api/auth/me/activity', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (!decoded?.uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const reviews = await Review.find({ userId: decoded.uid }).sort({ updatedAt: -1 }).limit(200).lean();
+    const mediaIds = Array.from(new Set(reviews.map(r => r.mediaId).filter(Boolean)));
+
+    const mediaMap = {};
+    if (mediaIds.length > 0) {
+      const projection = { id: 1, slug: 1, title: 1, poster: 1, posterUrl: 1, year: 1, type: 1 };
+      const query = { $or: [{ slug: { $in: mediaIds } }, { id: { $in: mediaIds } }] };
+      const [movies, tvshows, anime] = await Promise.all([
+        Movie.find(query, projection).lean(),
+        TVShow.find(query, projection).lean(),
+        Anime.find(query, projection).lean()
+      ]);
+      for (const doc of [...movies, ...tvshows, ...anime]) {
+        const info = {
+          id: doc.id || String(doc._id || ''),
+          slug: doc.slug || doc.id || String(doc._id || ''),
+          title: doc.title || 'Untitled',
+          poster: doc.poster || doc.posterUrl || '',
+          year: doc.year || '',
+          type: doc.type || 'movie'
+        };
+        if (doc.slug) mediaMap[doc.slug] = info;
+        if (doc.id) mediaMap[doc.id] = info;
+      }
+    }
+
+    const enriched = reviews.map(r => ({
+      ...r,
+      media: mediaMap[r.mediaId] || { slug: r.mediaId, title: r.mediaId, poster: '', year: '' }
+    }));
+
+    const ratings = enriched.filter(r => typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5);
+    const comments = enriched.filter(r => r.comment && r.comment.trim().length > 0);
+
+    return res.json({ ratings, comments, allReviews: enriched });
+  } catch (error) {
+    console.error('[AuthMeActivity] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// List registered site users (admin)
+app.get('/api/users', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const users = await User.find({}).sort({ createdAt: -1 }).limit(500).lean();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    const [total, today] = await Promise.all([
+      User.countDocuments(),
+      User.countDocuments({ createdAt: { $gte: startOfToday } })
+    ]);
+
+    return res.json({ users, stats: { total, today } });
+  } catch (error) {
+    console.error('[Users] List error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Delete a registered user (admin)
+app.delete('/api/users/:id', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const result = await User.findByIdAndDelete(req.params.id);
+    if (!result) return res.status(404).json({ error: 'User not found' });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[Users] Delete error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // Login
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body;
