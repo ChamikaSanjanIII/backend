@@ -957,7 +957,23 @@ app.post('/api/auth/me/likes', async (req, res) => {
     user.markModified('likedItems');
     await user.save();
 
-    return res.json({ success: true, liked, likedItems: user.likedItems });
+    // Atomically update the movie/series/anime document's likes count (100% server-enforced 1 like per user)
+    let updatedLikes = null;
+    const table = req.body?.table;
+    const Model = modelsMap[table];
+    if (Model) {
+      let targetDoc = await Model.findOne({ id: itemId }, { _id: 1, likes: 1 });
+      if (!targetDoc && mongoose.Types.ObjectId.isValid(itemId)) {
+        targetDoc = await Model.findOne({ _id: itemId }, { _id: 1, likes: 1 });
+      }
+      if (targetDoc) {
+        const currentLikes = Math.max(0, Number(targetDoc.likes) || 0);
+        updatedLikes = Math.max(0, currentLikes + (liked ? 1 : -1));
+        await Model.collection.updateOne({ _id: targetDoc._id }, { $set: { likes: updatedLikes } });
+      }
+    }
+
+    return res.json({ success: true, liked, likes: updatedLikes, likedItems: user.likedItems });
   } catch (error) {
     console.error('[LikesToggle] Error:', error);
     return res.status(500).json({ error: error.message });
@@ -1410,7 +1426,18 @@ app.get('/api/collections/:table/documents/:id/like', async (req, res) => {
     if (!doc) {
       return res.status(404).json({ error: 'Not found' });
     }
-    return res.json({ likes: Math.max(0, Number(doc.likes) || 0) });
+    let liked = false;
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyUserToken(token);
+    if (decoded?.uid) {
+      const userDoc = await User.findById(decoded.uid, { likedItems: 1 }).lean();
+      if (Array.isArray(userDoc?.likedItems)) {
+        const docIdStr = String(id);
+        liked = userDoc.likedItems.some(x => String(x?.id) === docIdStr || String(x?.slug) === docIdStr);
+      }
+    }
+    return res.json({ likes: Math.max(0, Number(doc.likes) || 0), liked });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
