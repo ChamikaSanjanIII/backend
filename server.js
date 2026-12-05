@@ -182,7 +182,9 @@ const reviewSchema = new mongoose.Schema({
   userName: { type: String, default: 'User' },
   userPicture: { type: String, default: '' },
   rating: { type: Number, min: 1, max: 5, default: null },
-  comment: { type: String, default: '', trim: true, maxlength: 1000 }
+  comment: { type: String, default: '', trim: true, maxlength: 1000 },
+  adminReply: { type: String, default: '', trim: true, maxlength: 1000 },
+  adminRepliedAt: { type: Date, default: null }
 }, {
   timestamps: true
 });
@@ -2004,6 +2006,83 @@ app.delete('/api/reviews/:mediaId/:reviewId', async (req, res) => {
     return res.json({ success: true, ...data });
   } catch (error) {
     console.error('[Reviews] Delete error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// List all reviews & comments (admin dashboard)
+app.get('/api/admin/reviews', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const reviews = await Review.find({}).sort({ createdAt: -1 }).limit(300).lean();
+    const mediaIds = Array.from(new Set(reviews.map(r => r.mediaId).filter(Boolean)));
+
+    const mediaMap = {};
+    if (mediaIds.length > 0) {
+      const projection = { id: 1, slug: 1, title: 1, poster: 1, posterUrl: 1 };
+      const query = { $or: [{ slug: { $in: mediaIds } }, { id: { $in: mediaIds } }] };
+      const [movies, tvshows, anime] = await Promise.all([
+        Movie.find(query, projection).lean(),
+        TVShow.find(query, projection).lean(),
+        Anime.find(query, projection).lean()
+      ]);
+      for (const doc of [...movies, ...tvshows, ...anime]) {
+        const info = {
+          slug: doc.slug || doc.id || String(doc._id || ''),
+          title: doc.title || 'Untitled',
+          poster: doc.poster || doc.posterUrl || ''
+        };
+        if (doc.slug) mediaMap[doc.slug] = info;
+        if (doc.id) mediaMap[doc.id] = info;
+      }
+    }
+
+    const enriched = reviews.map(r => ({
+      ...r,
+      media: mediaMap[r.mediaId] || { slug: r.mediaId, title: r.mediaId, poster: '' }
+    }));
+
+    const total = enriched.length;
+    const replied = enriched.filter(r => r.adminReply && r.adminReply.trim().length > 0).length;
+    const unreplied = total - replied;
+
+    return res.json({ reviews: enriched, stats: { total, replied, unreplied } });
+  } catch (error) {
+    console.error('[AdminReviews] List error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Admin reply to a user's review/comment
+app.put('/api/admin/reviews/:id/reply', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const replyText = String(req.body?.adminReply || '').trim().slice(0, 1000);
+    const updated = await Review.findByIdAndUpdate(
+      req.params.id,
+      {
+        adminReply: replyText,
+        adminRepliedAt: replyText ? new Date() : null
+      },
+      { new: true }
+    );
+    if (!updated) return res.status(404).json({ error: 'Review not found' });
+    return res.json({ success: true, review: updated });
+  } catch (error) {
+    console.error('[AdminReviews] Reply error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Admin delete a review/comment
+app.delete('/api/admin/reviews/:id', async (req, res) => {
+  if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const deleted = await Review.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Review not found' });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[AdminReviews] Delete error:', error);
     return res.status(500).json({ error: error.message });
   }
 });
