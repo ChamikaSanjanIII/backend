@@ -173,9 +173,7 @@ const userSchema = new mongoose.Schema({
   watchedEpisodes: { type: mongoose.Schema.Types.Mixed, default: {} },
   customLists: { type: [mongoose.Schema.Types.Mixed], default: [] },
   downloadHistory: { type: [mongoose.Schema.Types.Mixed], default: [] },
-  followedPeople: { type: [mongoose.Schema.Types.Mixed], default: [] },
   reminders: { type: [mongoose.Schema.Types.Mixed], default: [] },
-  topFavorites: { type: [mongoose.Schema.Types.Mixed], default: [] },
   preferences: {
     type: mongoose.Schema.Types.Mixed,
     default: { defaultQuality: '1080p', subtitleType: 'softcoded' }
@@ -1039,23 +1037,10 @@ app.get('/api/auth/me/profile-full', async (req, res) => {
     const uid = getAuthUid(req);
     if (!uid) return res.status(401).json({ error: 'Unauthorized' });
 
-    const [userDoc, reviews, userRequests, topReviewsAgg] = await Promise.all([
+    const [userDoc, reviews, userRequests] = await Promise.all([
       User.findById(uid).lean(),
       Review.find({ userId: uid }).sort({ updatedAt: -1 }).limit(200).lean(),
-      MovieRequest.find({ userId: uid }).sort({ createdAt: -1 }).limit(50).lean(),
-      Review.aggregate([
-        {
-          $group: {
-            _id: '$userId',
-            userName: { $first: '$userName' },
-            userPicture: { $first: '$userPicture' },
-            reviewCount: { $sum: 1 },
-            helpfulCount: { $sum: { $size: { $ifNull: ['$helpfulBy', []] } } }
-          }
-        },
-        { $sort: { helpfulCount: -1, reviewCount: -1 } },
-        { $limit: 10 }
-      ])
+      MovieRequest.find({ userId: uid }).sort({ createdAt: -1 }).limit(50).lean()
     ]);
 
     if (!userDoc) return res.status(401).json({ error: 'User not found' });
@@ -1128,15 +1113,12 @@ app.get('/api/auth/me/profile-full', async (req, res) => {
       watchedEpisodes: userDoc.watchedEpisodes && typeof userDoc.watchedEpisodes === 'object' ? userDoc.watchedEpisodes : {},
       customLists: Array.isArray(userDoc.customLists) ? userDoc.customLists : [],
       downloadHistory: Array.isArray(userDoc.downloadHistory) ? userDoc.downloadHistory : [],
-      followedPeople: Array.isArray(userDoc.followedPeople) ? userDoc.followedPeople : [],
       reminders: Array.isArray(userDoc.reminders) ? userDoc.reminders : [],
-      topFavorites: Array.isArray(userDoc.topFavorites) ? userDoc.topFavorites : [],
       preferences: userDoc.preferences || { defaultQuality: '1080p', subtitleType: 'softcoded' },
       allReviews: enrichedReviews,
       requests: userRequests,
       notifications,
-      gamification,
-      leaderboard: topReviewsAgg || []
+      gamification
     });
   } catch (error) {
     console.error('[ProfileFull] Error:', error);
@@ -1335,37 +1317,6 @@ app.post('/api/auth/me/download-history', async (req, res) => {
   }
 });
 
-// #9: Follow Actor / Director / Studio
-app.post('/api/auth/me/follow', async (req, res) => {
-  try {
-    const uid = getAuthUid(req);
-    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
-    const { name, role, photo } = req.body || {};
-    if (!name) return res.status(400).json({ error: 'Name required' });
-
-    const user = await User.findById(uid);
-    if (!user) return res.status(401).json({ error: 'User not found' });
-
-    const list = Array.isArray(user.followedPeople) ? user.followedPeople : [];
-    const key = `${String(role || 'actor').toLowerCase()}:${String(name).toLowerCase().trim()}`;
-    const idx = list.findIndex(p => `${String(p.role || 'actor').toLowerCase()}:${String(p.name || '').toLowerCase().trim()}` === key);
-    let following = false;
-    if (idx >= 0) {
-      list.splice(idx, 1);
-      following = false;
-    } else {
-      list.unshift({ name: String(name).trim(), role: role || 'actor', photo: photo || '', followedAt: Date.now() });
-      following = true;
-    }
-    user.followedPeople = list.slice(0, 100);
-    user.markModified('followedPeople');
-    await user.save();
-    return res.json({ success: true, following, followedPeople: user.followedPeople });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
 // #11: Upcoming Release Reminders
 app.post('/api/auth/me/reminders', async (req, res) => {
   try {
@@ -1399,43 +1350,6 @@ app.post('/api/auth/me/reminders', async (req, res) => {
     user.markModified('reminders');
     await user.save();
     return res.json({ success: true, reminded, reminders: user.reminders });
-  } catch (error) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// #12: Pin / Unpin Top 4 Favorite Movies
-app.post('/api/auth/me/top-favorites', async (req, res) => {
-  try {
-    const uid = getAuthUid(req);
-    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
-    const item = req.body?.item;
-    const itemId = String(item?.id || item?.slug || '').trim();
-    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
-
-    const user = await User.findById(uid);
-    if (!user) return res.status(401).json({ error: 'User not found' });
-
-    const list = Array.isArray(user.topFavorites) ? user.topFavorites : [];
-    const idx = list.findIndex(x => String(x?.id || x?.slug) === itemId);
-    let pinned = false;
-    if (idx >= 0) {
-      list.splice(idx, 1);
-      pinned = false;
-    } else {
-      list.unshift({
-        id: itemId,
-        slug: item.slug || itemId,
-        title: item.title || 'Untitled',
-        poster: item.poster || '',
-        year: item.year || ''
-      });
-      pinned = true;
-    }
-    user.topFavorites = list.slice(0, 4);
-    user.markModified('topFavorites');
-    await user.save();
-    return res.json({ success: true, pinned, topFavorites: user.topFavorites });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -2266,15 +2180,19 @@ app.delete('/api/collections/:table/documents/:id', async (req, res) => {
 
 // ── Movie Request Routes ───────────────────────────────────────────────────────
 
-// Submit a request (public)
+// Submit a request (authenticated users only)
 app.post('/api/requests', async (req, res) => {
   try {
+    const uid = getAuthUid(req);
+    if (!uid) {
+      return res.status(401).json({ error: 'Please sign in to submit a movie request.' });
+    }
     const { requesterName, movieName, type, moreDetails } = req.body;
     if (!requesterName || !movieName) {
       return res.status(400).json({ error: 'requesterName and movieName are required' });
     }
     const newRequest = new MovieRequest({
-      userId: getAuthUid(req) || '',
+      userId: uid,
       requesterName,
       movieName,
       type: type || 'movie',
