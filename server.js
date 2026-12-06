@@ -1006,11 +1006,11 @@ function computeUserXpAndLevel(userDoc, reviewsCount = 0, helpfulReceived = 0) {
   );
 
   const levels = [
-    { name: 'Bronze Viewer', min: 0, max: 100, color: '#cd7f32' },
-    { name: 'Silver Fan', min: 100, max: 300, color: '#cbd5e1' },
-    { name: 'Gold Cinephile', min: 300, max: 700, color: '#C5A059' },
-    { name: 'Platinum Critic', min: 700, max: 1500, color: '#38bdf8' },
-    { name: 'VIP Cinephile', min: 1500, max: 5000, color: '#f43f5e' }
+    { name: 'Bronze Viewer', min: 0, max: 1000, color: '#cd7f32' },
+    { name: 'Silver Fan', min: 1000, max: 3000, color: '#cbd5e1' },
+    { name: 'Gold Cinephile', min: 3000, max: 7000, color: '#C5A059' },
+    { name: 'Platinum Critic', min: 7000, max: 15000, color: '#38bdf8' },
+    { name: 'VIP Cinephile', min: 15000, max: 50000, color: '#f43f5e' }
   ];
 
   let current = levels[0];
