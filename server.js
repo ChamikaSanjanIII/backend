@@ -134,6 +134,7 @@ const modelsMap = {
 
 // ── Movie Request Schema ───────────────────────────────────────────────────────
 const movieRequestSchema = new mongoose.Schema({
+  userId: { type: String, default: '', index: true },
   requesterName: { type: String, required: true },
   movieName: { type: String, required: true },
   type: { type: String, enum: ['movie', 'series', 'anime'], default: 'movie' },
@@ -168,6 +169,18 @@ const userSchema = new mongoose.Schema({
   picture: { type: String, default: '' },
   watchlist: { type: [mongoose.Schema.Types.Mixed], default: [] },
   likedItems: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  watchHistory: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  watchedEpisodes: { type: mongoose.Schema.Types.Mixed, default: {} },
+  customLists: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  downloadHistory: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  followedPeople: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  reminders: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  topFavorites: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  preferences: {
+    type: mongoose.Schema.Types.Mixed,
+    default: { defaultQuality: '1080p', subtitleType: 'softcoded' }
+  },
+  xp: { type: Number, default: 0 },
   lastLoginAt: { type: Date, default: Date.now }
 }, {
   timestamps: true
@@ -183,6 +196,7 @@ const reviewSchema = new mongoose.Schema({
   userPicture: { type: String, default: '' },
   rating: { type: Number, min: 1, max: 5, default: null },
   comment: { type: String, default: '', trim: true, maxlength: 1000 },
+  helpfulBy: { type: [String], default: [] },
   adminReply: { type: String, default: '', trim: true, maxlength: 1000 },
   adminRepliedAt: { type: Date, default: null }
 }, {
@@ -980,6 +994,502 @@ app.post('/api/auth/me/likes', async (req, res) => {
   }
 });
 
+// Helper: compute XP & Level info from user data + reviews
+function computeUserXpAndLevel(userDoc, reviewsCount = 0, helpfulReceived = 0) {
+  const watchedCount = Array.isArray(userDoc?.watchHistory) ? userDoc.watchHistory.length : 0;
+  const epMap = userDoc?.watchedEpisodes && typeof userDoc.watchedEpisodes === 'object' ? userDoc.watchedEpisodes : {};
+  const epCount = Object.values(epMap).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0);
+  const likesCount = Array.isArray(userDoc?.likedItems) ? userDoc.likedItems.length : 0;
+  const watchlistCount = Array.isArray(userDoc?.watchlist) ? userDoc.watchlist.length : 0;
+
+  const xp = Math.max(
+    Number(userDoc?.xp) || 0,
+    watchedCount * 15 + epCount * 10 + reviewsCount * 25 + likesCount * 5 + watchlistCount * 5 + helpfulReceived * 10
+  );
+
+  const levels = [
+    { name: 'Bronze Viewer', min: 0, max: 100, color: '#cd7f32' },
+    { name: 'Silver Fan', min: 100, max: 300, color: '#cbd5e1' },
+    { name: 'Gold Cinephile', min: 300, max: 700, color: '#C5A059' },
+    { name: 'Platinum Critic', min: 700, max: 1500, color: '#38bdf8' },
+    { name: 'VIP Cinephile', min: 1500, max: 5000, color: '#f43f5e' }
+  ];
+
+  let current = levels[0];
+  for (const lvl of levels) {
+    if (xp >= lvl.min) current = lvl;
+  }
+  const span = Math.max(1, current.max - current.min);
+  const progressPct = Math.min(100, Math.round(((xp - current.min) / span) * 100));
+
+  return { xp, level: current.name, levelColor: current.color, nextLevelXp: current.max, progressPct };
+}
+
+// Helper: auth user from Bearer token
+function getAuthUid(req) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const decoded = verifyUserToken(token);
+  return decoded?.uid || null;
+}
+
+// Full Profile Bundle (1 lightweight call for all 15 profile features)
+app.get('/api/auth/me/profile-full', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+
+    const [userDoc, reviews, userRequests, topReviewsAgg] = await Promise.all([
+      User.findById(uid).lean(),
+      Review.find({ userId: uid }).sort({ updatedAt: -1 }).limit(200).lean(),
+      MovieRequest.find({ userId: uid }).sort({ createdAt: -1 }).limit(50).lean(),
+      Review.aggregate([
+        {
+          $group: {
+            _id: '$userId',
+            userName: { $first: '$userName' },
+            userPicture: { $first: '$userPicture' },
+            reviewCount: { $sum: 1 },
+            helpfulCount: { $sum: { $size: { $ifNull: ['$helpfulBy', []] } } }
+          }
+        },
+        { $sort: { helpfulCount: -1, reviewCount: -1 } },
+        { $limit: 10 }
+      ])
+    ]);
+
+    if (!userDoc) return res.status(401).json({ error: 'User not found' });
+
+    const mediaIds = Array.from(new Set(reviews.map(r => r.mediaId).filter(Boolean)));
+    const mediaMap = {};
+    if (mediaIds.length > 0) {
+      const projection = { id: 1, slug: 1, title: 1, poster: 1, posterUrl: 1, year: 1, type: 1, genres: 1 };
+      const query = { $or: [{ slug: { $in: mediaIds } }, { id: { $in: mediaIds } }] };
+      const [movies, tvshows, anime] = await Promise.all([
+        Movie.find(query, projection).lean(),
+        TVShow.find(query, projection).lean(),
+        Anime.find(query, projection).lean()
+      ]);
+      for (const doc of [...movies, ...tvshows, ...anime]) {
+        const info = {
+          id: doc.id || String(doc._id || ''),
+          slug: doc.slug || doc.id || String(doc._id || ''),
+          title: doc.title || 'Untitled',
+          poster: doc.poster || doc.posterUrl || '',
+          year: doc.year || '',
+          type: doc.type || 'movie',
+          genres: doc.genres || []
+        };
+        if (doc.slug) mediaMap[doc.slug] = info;
+        if (doc.id) mediaMap[doc.id] = info;
+      }
+    }
+
+    const enrichedReviews = reviews.map(r => ({
+      ...r,
+      media: mediaMap[r.mediaId] || { slug: r.mediaId, title: r.mediaId, poster: '', year: '' }
+    }));
+
+    const helpfulReceived = reviews.reduce((sum, r) => sum + (Array.isArray(r.helpfulBy) ? r.helpfulBy.length : 0), 0);
+    const gamification = computeUserXpAndLevel(userDoc, reviews.length, helpfulReceived);
+
+    // Personal notifications: admin replies to user's comments + completed requests
+    const notifications = [];
+    for (const r of enrichedReviews) {
+      if (r.adminReply && r.adminReply.trim()) {
+        notifications.push({
+          id: `reply-${r._id}`,
+          type: 'reply',
+          title: `CMovieZ Team replied to your comment on ${r.media?.title || r.mediaId}`,
+          message: r.adminReply,
+          href: `/watch/${r.media?.slug || r.mediaId}`,
+          createdAt: r.adminRepliedAt || r.updatedAt
+        });
+      }
+    }
+    for (const reqItem of userRequests) {
+      if (reqItem.status === 'complete' || reqItem.status === 'rejected') {
+        notifications.push({
+          id: `req-${reqItem._id}`,
+          type: 'request',
+          title: `Request "${reqItem.movieName}" is ${reqItem.status}`,
+          message: reqItem.adminNote || (reqItem.status === 'complete' ? 'Your requested title is now available!' : 'Request was declined.'),
+          href: '/request',
+          createdAt: reqItem.updatedAt || reqItem.createdAt
+        });
+      }
+    }
+    notifications.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+
+    return res.json({
+      watchlist: Array.isArray(userDoc.watchlist) ? userDoc.watchlist : [],
+      likedItems: Array.isArray(userDoc.likedItems) ? userDoc.likedItems : [],
+      watchHistory: Array.isArray(userDoc.watchHistory) ? userDoc.watchHistory : [],
+      watchedEpisodes: userDoc.watchedEpisodes && typeof userDoc.watchedEpisodes === 'object' ? userDoc.watchedEpisodes : {},
+      customLists: Array.isArray(userDoc.customLists) ? userDoc.customLists : [],
+      downloadHistory: Array.isArray(userDoc.downloadHistory) ? userDoc.downloadHistory : [],
+      followedPeople: Array.isArray(userDoc.followedPeople) ? userDoc.followedPeople : [],
+      reminders: Array.isArray(userDoc.reminders) ? userDoc.reminders : [],
+      topFavorites: Array.isArray(userDoc.topFavorites) ? userDoc.topFavorites : [],
+      preferences: userDoc.preferences || { defaultQuality: '1080p', subtitleType: 'softcoded' },
+      allReviews: enrichedReviews,
+      requests: userRequests,
+      notifications,
+      gamification,
+      leaderboard: topReviewsAgg || []
+    });
+  } catch (error) {
+    console.error('[ProfileFull] Error:', error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #1 & #13: Log Watch History / Continue Watching
+app.post('/api/auth/me/watch-history', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.watchHistory) ? user.watchHistory : [];
+    const filtered = list.filter(x => String(x?.id || x?.slug) !== itemId);
+    filtered.unshift({
+      id: itemId,
+      slug: item.slug || itemId,
+      title: item.title || 'Untitled',
+      poster: item.poster || '',
+      year: item.year || '',
+      type: item.type || 'movie',
+      genres: item.genres || [],
+      progress: Math.min(100, Math.max(0, Number(item.progress) || 25)),
+      season: item.season || null,
+      episode: item.episode || null,
+      watchedAt: Date.now()
+    });
+    user.watchHistory = filtered.slice(0, 150);
+    user.markModified('watchHistory');
+    await user.save();
+    return res.json({ success: true, watchHistory: user.watchHistory });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #2: Toggle Watched Episode
+app.post('/api/auth/me/watched-episodes', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const { seriesId, episodeKey, seriesTitle, poster, slug } = req.body || {};
+    if (!seriesId || !episodeKey) return res.status(400).json({ error: 'seriesId and episodeKey required' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const map = user.watchedEpisodes && typeof user.watchedEpisodes === 'object' ? { ...user.watchedEpisodes } : {};
+    const entry = Array.isArray(map[seriesId]) ? { title: seriesTitle || seriesId, poster: poster || '', slug: slug || seriesId, episodes: map[seriesId] }
+      : (map[seriesId] && Array.isArray(map[seriesId].episodes) ? { ...map[seriesId] } : { title: seriesTitle || seriesId, poster: poster || '', slug: slug || seriesId, episodes: [] });
+
+    const idx = entry.episodes.indexOf(episodeKey);
+    let watched = false;
+    if (idx >= 0) {
+      entry.episodes.splice(idx, 1);
+      watched = false;
+    } else {
+      entry.episodes.push(episodeKey);
+      watched = true;
+    }
+    entry.updatedAt = Date.now();
+    if (seriesTitle) entry.title = seriesTitle;
+    if (poster) entry.poster = poster;
+    if (slug) entry.slug = slug;
+
+    map[seriesId] = entry;
+    user.watchedEpisodes = map;
+    user.markModified('watchedEpisodes');
+    await user.save();
+    return res.json({ success: true, watched, watchedEpisodes: user.watchedEpisodes });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #3: Custom Lists (Create / Delete / Toggle Item)
+app.post('/api/auth/me/custom-lists', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    if (!name) return res.status(400).json({ error: 'List name is required' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const lists = Array.isArray(user.customLists) ? user.customLists : [];
+    const newList = {
+      id: `list_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      description: String(req.body?.description || '').trim().slice(0, 200),
+      items: [],
+      createdAt: Date.now()
+    };
+    lists.unshift(newList);
+    user.customLists = lists.slice(0, 30);
+    user.markModified('customLists');
+    await user.save();
+    return res.json({ success: true, list: newList, customLists: user.customLists });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/auth/me/custom-lists/:listId/items', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const lists = Array.isArray(user.customLists) ? user.customLists : [];
+    const target = lists.find(l => l.id === req.params.listId);
+    if (!target) return res.status(404).json({ error: 'List not found' });
+
+    target.items = Array.isArray(target.items) ? target.items : [];
+    const idx = target.items.findIndex(x => String(x?.id || x?.slug) === itemId);
+    let added = false;
+    if (idx >= 0) {
+      target.items.splice(idx, 1);
+      added = false;
+    } else {
+      target.items.unshift({
+        id: itemId,
+        slug: item.slug || itemId,
+        title: item.title || 'Untitled',
+        poster: item.poster || '',
+        year: item.year || '',
+        addedAt: Date.now()
+      });
+      added = true;
+    }
+    user.markModified('customLists');
+    await user.save();
+    return res.json({ success: true, added, customLists: user.customLists });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/auth/me/custom-lists/:listId', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    user.customLists = (Array.isArray(user.customLists) ? user.customLists : []).filter(l => l.id !== req.params.listId);
+    user.markModified('customLists');
+    await user.save();
+    return res.json({ success: true, customLists: user.customLists });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #7: Log Download History
+app.post('/api/auth/me/download-history', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.downloadHistory) ? user.downloadHistory : [];
+    const filtered = list.filter(x => String(x?.id || x?.slug) !== itemId);
+    filtered.unshift({
+      id: itemId,
+      slug: item.slug || itemId,
+      title: item.title || 'Untitled',
+      poster: item.poster || '',
+      quality: item.quality || '',
+      downloadedAt: Date.now()
+    });
+    user.downloadHistory = filtered.slice(0, 150);
+    user.markModified('downloadHistory');
+    await user.save();
+    return res.json({ success: true, downloadHistory: user.downloadHistory });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #9: Follow Actor / Director / Studio
+app.post('/api/auth/me/follow', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const { name, role, photo } = req.body || {};
+    if (!name) return res.status(400).json({ error: 'Name required' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.followedPeople) ? user.followedPeople : [];
+    const key = `${String(role || 'actor').toLowerCase()}:${String(name).toLowerCase().trim()}`;
+    const idx = list.findIndex(p => `${String(p.role || 'actor').toLowerCase()}:${String(p.name || '').toLowerCase().trim()}` === key);
+    let following = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      following = false;
+    } else {
+      list.unshift({ name: String(name).trim(), role: role || 'actor', photo: photo || '', followedAt: Date.now() });
+      following = true;
+    }
+    user.followedPeople = list.slice(0, 100);
+    user.markModified('followedPeople');
+    await user.save();
+    return res.json({ success: true, following, followedPeople: user.followedPeople });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #11: Upcoming Release Reminders
+app.post('/api/auth/me/reminders', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.reminders) ? user.reminders : [];
+    const idx = list.findIndex(x => String(x?.id || x?.slug) === itemId);
+    let reminded = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      reminded = false;
+    } else {
+      list.unshift({
+        id: itemId,
+        slug: item.slug || itemId,
+        title: item.title || 'Untitled',
+        poster: item.poster || '',
+        releaseDate: item.releaseDate || item.year || '',
+        createdAt: Date.now()
+      });
+      reminded = true;
+    }
+    user.reminders = list.slice(0, 100);
+    user.markModified('reminders');
+    await user.save();
+    return res.json({ success: true, reminded, reminders: user.reminders });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #12: Pin / Unpin Top 4 Favorite Movies
+app.post('/api/auth/me/top-favorites', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const item = req.body?.item;
+    const itemId = String(item?.id || item?.slug || '').trim();
+    if (!itemId) return res.status(400).json({ error: 'Invalid item' });
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const list = Array.isArray(user.topFavorites) ? user.topFavorites : [];
+    const idx = list.findIndex(x => String(x?.id || x?.slug) === itemId);
+    let pinned = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      pinned = false;
+    } else {
+      list.unshift({
+        id: itemId,
+        slug: item.slug || itemId,
+        title: item.title || 'Untitled',
+        poster: item.poster || '',
+        year: item.year || ''
+      });
+      pinned = true;
+    }
+    user.topFavorites = list.slice(0, 4);
+    user.markModified('topFavorites');
+    await user.save();
+    return res.json({ success: true, pinned, topFavorites: user.topFavorites });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #15: Save Subtitle & Quality Preferences
+app.put('/api/auth/me/preferences', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+    const { defaultQuality, subtitleType } = req.body || {};
+
+    const user = await User.findById(uid);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    user.preferences = {
+      defaultQuality: defaultQuality || user.preferences?.defaultQuality || '1080p',
+      subtitleType: subtitleType || user.preferences?.subtitleType || 'softcoded'
+    };
+    user.markModified('preferences');
+    await user.save();
+    return res.json({ success: true, preferences: user.preferences });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// #14: Toggle Helpful Vote on a Review
+app.post('/api/reviews/:mediaId/:reviewId/helpful', async (req, res) => {
+  try {
+    const uid = getAuthUid(req);
+    if (!uid) return res.status(401).json({ error: 'Please sign in to vote.' });
+
+    const review = await Review.findById(req.params.reviewId);
+    if (!review) return res.status(404).json({ error: 'Review not found' });
+
+    const arr = Array.isArray(review.helpfulBy) ? review.helpfulBy : [];
+    const idx = arr.indexOf(uid);
+    let helpful = false;
+    if (idx >= 0) {
+      arr.splice(idx, 1);
+      helpful = false;
+    } else {
+      arr.push(uid);
+      helpful = true;
+    }
+    review.helpfulBy = arr;
+    await review.save();
+    return res.json({ success: true, helpful, helpfulCount: arr.length });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // List registered site users (admin)
 app.get('/api/users', async (req, res) => {
   if (!verifyAuth(req)) return res.status(401).json({ error: 'Unauthorized' });
@@ -1763,7 +2273,13 @@ app.post('/api/requests', async (req, res) => {
     if (!requesterName || !movieName) {
       return res.status(400).json({ error: 'requesterName and movieName are required' });
     }
-    const newRequest = new MovieRequest({ requesterName, movieName, type: type || 'movie', moreDetails: moreDetails || '' });
+    const newRequest = new MovieRequest({
+      userId: getAuthUid(req) || '',
+      requesterName,
+      movieName,
+      type: type || 'movie',
+      moreDetails: moreDetails || ''
+    });
     await newRequest.save();
     return res.status(201).json(newRequest);
   } catch (error) {
